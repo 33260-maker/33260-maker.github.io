@@ -37,7 +37,7 @@ button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line
 <body>
 <main>
 <h1>Luau Obfuscator</h1>
-<p class="sub">MV_KUO, MV_ENC_FUNC, EFF_KUO, Junk, MBA NUM_KUO, VM (Dual-Stream + Lazy K Pool), CFF_KUO, GC_WRAP และ ANTI_TAMPER</p>
+<p class="sub">MV_KUO, MV_ENC_FUNC, EFF_KUO, Junk, MBA NUM_KUO, VM (Dual-Stream + Direct Lazy K Pool), CFF_KUO, GC_WRAP และ ANTI_TAMPER</p>
 
 <label class="lbl" for="src">โค้ด Luau ต้นฉบับ</label>
 <textarea id="src" spellcheck="false" placeholder="วางโค้ด Luau ที่นี่"></textarea>
@@ -48,7 +48,7 @@ button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line
 <label class="opt"><input type="checkbox" id="o_eff" checked><code>EFF_KUO</code><small>เข้ารหัส string ด้วย XOR ที่คีย์เปลี่ยนตามตำแหน่งของตัวอักษร แล้วถอดรหัสตอนรัน</small></label>
 <label class="opt"><input type="checkbox" id="o_junk" checked><code>Junk</code><small>แทรกโค้ดที่ไม่มีผลต่อการทำงานไว้ส่วนบนของไฟล์</small></label>
 <label class="opt"><input type="checkbox" id="o_num" checked><code>NUM_KUO</code><small>แปลงตัวเลขและ true/false ด้วย Mixed Boolean-Arithmetic (MBA) และนิพจน์ที่ให้ค่าเดิม</small></label>
-<label class="opt"><input type="checkbox" id="o_enc" checked><code>VM_ENC</code><small>เข้ารหัส dual-stream bytecode + Lazy Encrypted K Pool พร้อม checksum ตรวจตอนรัน</small></label>
+<label class="opt"><input type="checkbox" id="o_enc" checked><code>VM_ENC</code><small>เข้ารหัส dual-stream bytecode + Direct Lazy K Pool พร้อม checksum ตรวจตอนรัน</small></label>
 <label class="opt"><input type="checkbox" id="o_at" checked><code>ANTI_TAMPER</code><small>ตรวจ built-in ด้วย debug.info + behavior probe, rolling check แบบกระจาย, table.freeze และล้างตัวแปรชั่วคราว</small></label>
 <label class="opt"><input type="checkbox" id="o_gc" checked><code>GC_KUO</code><small>เก็บ built-in ที่ใช้บ่อยไว้ในตัวแปร local ชื่อสุ่ม ใช้กับโหมดปกติ ไม่ใช้กับ VM</small></label>
 <label class="opt"><input type="checkbox" id="o_wrap"><code>GC_WRAP</code><small>ห่อโค้ดด้วย return(function(...) ... end)(...) พร้อม payload เข้ารหัส XOR ใน long string</small></label>
@@ -63,7 +63,7 @@ button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line
 <textarea id="out" readonly placeholder="ผลลัพธ์จะแสดงที่นี่"></textarea>
 <div class="row"><button id="cp" class="ghost">คัดลอกผลลัพธ์</button></div>
 
-<p class="note">Lazy Encrypted K Pool + MBA ลดการเห็นค่าคงที่ทั้งตารางในหน่วยความจำตั้งแต่เริ่ม แต่บนฝั่ง client ยังคงเป็นชั้นถ่วงเวลา ไม่ใช่การป้องกันเด็ดขาด</p>
+<p class="note">GET_K ถอดรหัสจาก KE โดยตรงตามชนิดข้อมูล (s/n/b/r) ไม่พึ่ง loadstring ซ้อน และ GC_WRAP ใช้ fallback ของ loader/setfenv เพื่อลดโอกาสพังบน executor</p>
 </main>
 <script>
 const KW=new Set("and break do else elseif end false for function goto if in local nil not or repeat return then true until while continue".split(" "));
@@ -145,22 +145,28 @@ function buildGCWrap(codeStr,usedSet,kwSet){
   });
   const payload=enc.map(v=>String.fromCharCode(v)).join("");
   const eq=pickLongBracket(payload);
-  const bByte=fresh(),bBand=fresh(),bBxor=fresh(),bChar=fresh(),bConcat=fresh(),bType=fresh(),bPcall=fresh(),bLoad=fresh(),bEnv=fresh();
-  const vData=fresh(),vSeed=fresh(),vStep=fresh(),vSum=fresh(),vOut=fresh(),vPrev=fresh(),vIdx=fresh(),vCur=fresh(),vKey=fresh(),vPlain=fresh(),vCode=fresh(),vChk=fresh(),vFn=fresh();
+  const bByte=fresh(),bBand=fresh(),bBxor=fresh(),bChar=fresh(),bConcat=fresh(),bType=fresh(),bPcall=fresh(),bLoad=fresh(),bEnv=fresh(),bSetf=fresh();
+  const vData=fresh(),vSeed=fresh(),vStep=fresh(),vSum=fresh(),vOut=fresh(),vPrev=fresh(),vIdx=fresh(),vCur=fresh(),vKey=fresh(),vPlain=fresh(),vCode=fresh(),vChk=fresh(),vFn=fresh(),vOk=fresh();
   return [
     `return(function(...)`,
     `local ${bByte},${bBand},${bBxor}=string.byte,bit32.band,bit32.bxor`,
     `local ${bChar},${bConcat},${bType},${bPcall}=string.char,table.concat,type,pcall`,
-    `local ${bLoad}=loadstring or (getfenv and getfenv().loadstring)`,
-    `local ${bEnv}=getfenv and getfenv() or _G`,
+    `local ${bEnv}=(${bType}(getfenv)=="function" and ${bPcall}(getfenv)) and select(2,${bPcall}(getfenv)) or (_G or shared or nil)`,
+    `local ${bSetf}=(${bType}(setfenv)=="function") and setfenv or nil`,
+    `local ${bLoad}=nil`,
+    `for _,${vIdx} in ipairs({loadstring,load,(${bEnv} and ${bEnv}.loadstring),(_G and _G.loadstring)}) do if ${bType}(${vIdx})=="function" then ${bLoad}=${vIdx} break end end`,
     `local ${vData}=[${eq}[${payload}]${eq}]`,
     `local ${vSeed},${vStep},${vSum}=${seed},${step},${sum}`,
     `local ${vOut},${vPrev}={},0`,
     `for ${vIdx}=1,#${vData} do local ${vCur}=${bByte}(${vData},${vIdx}) local ${vKey}=${bBand}((${vSeed}+(${vIdx}-1)*${vStep})*73+19,255) local ${vPlain}=${bBxor}(${bBxor}(${vCur},${vPrev}),${vKey}) ${vPrev}=${vCur} ${vOut}[${vIdx}]=${bChar}(${vPlain}) end`,
     `local ${vCode}=${bConcat}(${vOut})`,
     `local ${vChk}=0 for ${vIdx}=1,#${vCode} do ${vChk}=(${vChk}+${bByte}(${vCode},${vIdx}))%4294967296 end`,
-    `if ${vChk}~=${vSum} then error("payload tampered") end`,
-    `if ${bType}(${bLoad})=="function" then local ${vFn}=${bLoad}(${vCode}) if ${bType}(${vFn})=="function" then if ${bType}(setfenv)=="function" then ${bPcall}(setfenv,${vFn},${bEnv}) end return ${vFn}(...) end end`,
+    `if ${vChk}~=${vSum} then return nil end`,
+    `if ${bType}(${bLoad})~="function" then return nil end`,
+    `local ${vOk},${vFn}=${bPcall}(${bLoad},${vCode})`,
+    `if not ${vOk} or ${bType}(${vFn})~="function" then return nil end`,
+    `if ${bSetf} and ${bEnv} then ${bPcall}(${bSetf},${vFn},${bEnv}) end`,
+    `return ${vFn}(...)`,
     `return end)(...)`
   ].join("\n");
 }
@@ -392,19 +398,33 @@ local function GET_K(i)
   if v~=nil then return v end
   local slot=KE and KE[i]
   if not slot then return nil end
-  local t,k=slot[1],slot[2]
-  local r={}
-  for j=1,#t do
-    local idx=j-1
-    r[j]=_char(_bxor(t[j],(k*(idx+3)+7*idx*idx+11*idx)%256))
-  end
-  local src=_concat(r)
-  local fn=loadstring or (getfenv and getfenv().loadstring)
-  if _type(fn)=="function" then
-    local ok,val=pcall(function()return fn("return "..src)()end)
-    if ok then v=val else v=src end
+  local ty=slot[1]
+  if ty=="n" then
+    v=slot[2]
+  elseif ty=="b" then
+    v=(slot[2]==1)
+  elseif ty=="s" then
+    local t,k=slot[2],slot[3]
+    local r={}
+    for j=1,#t do
+      local idx=j-1
+      r[j]=_char(_bxor(t[j],(k*(idx+3)+7*idx*idx+11*idx)%256))
+    end
+    v=_concat(r)
   else
-    v=src
+    local t,k=slot[2],slot[3]
+    local r={}
+    for j=1,#t do
+      local idx=j-1
+      r[j]=_char(_bxor(t[j],(k*(idx+3)+7*idx*idx+11*idx)%256))
+    end
+    local raw=_concat(r)
+    local arr={}
+    for part in string.gmatch(raw,"[^,]+") do
+      local numVal=tonumber(part)
+      arr[#arr+1]=numVal or part
+    end
+    v=arr
   end
   KC[i]=v
   return v
@@ -509,10 +529,13 @@ function buildVM(T,cff,raw,num,enc,antiTamper){
   const K=[],protos=[];
   let F=null;
   const rint=()=>1+Math.floor(Math.random()*255);
-  const strLua=bytes=>{const k=rint();return `D({${bytes.map((b,j)=>b^ksS(j,k)).join(",")}},${k})`};
   const emit=(op,a=0,b=0)=>{const s=F.code.length;F.code.push(op,a,b);return s};
   const here=()=>F.code.length+1;
-  const kidx=x=>{K.push(x);return K.length};
+  const kidx=entry=>{K.push(entry);return K.length};
+  const kStr=bytes=>({ty:"s",bytes});
+  const kNum=v=>({ty:"n",val:Number(v)});
+  const kBool=v=>({ty:"b",val:v==="true"?1:0});
+  const kRaw=str=>({ty:"r",bytes:[...TE.encode(str)]});
   const declare=n=>{const s=++F.nslot;F.scopes.at(-1).set(n,s);return s};
   const lookup=n=>{let d=0;for(let f=F;f;f=f.parent,d++)for(let i=f.scopes.length-1;i>=0;i--)if(f.scopes[i].has(n))return {d,s:f.scopes[i].get(n)};return null};
   const compileProto=(ps,body)=>{
@@ -525,27 +548,33 @@ function buildVM(T,cff,raw,num,enc,antiTamper){
   };
   const cexp=e=>{
     switch(e.k){
-      case "c":if(e.ty==="z")emit(2);else emit(1,kidx(e.ty==="s"?strLua(e.v):num&&e.ty==="n"?numExpr(e.v):num&&e.ty==="b"?boolExpr(e.v):e.v));return;
+      case "c":{
+        if(e.ty==="z")emit(2);
+        else if(e.ty==="s")emit(1,kidx(kStr(e.v)));
+        else if(e.ty==="n")emit(1,kidx(kNum(e.v)));
+        else if(e.ty==="b")emit(1,kidx(kBool(e.v)));
+        return;
+      }
       case "name":{
         const r=lookup(e.n);
-        if(!r)emit(5,kidx(strLua([...TE.encode(e.n)])));
+        if(!r)emit(5,kidx(kStr([...TE.encode(e.n)])));
         else if(r.d)emit(24,r.d,r.s);
         else emit(3,r.s);
         return;
       }
       case "idx":cexp(e.o);cexp(e.key);emit(7);return;
-      case "mcall":cexp(e.o);emit(17);emit(1,kidx(strLua([...TE.encode(e.m)])));emit(7);emit(18);e.args.forEach(a=>cexp(a));emit(9,e.args.length+1);return;
+      case "mcall":cexp(e.o);emit(17);emit(1,kidx(kStr([...TE.encode(e.m)])));emit(7);emit(18);e.args.forEach(a=>cexp(a));emit(9,e.args.length+1);return;
       case "call":cexp(e.f);e.args.forEach(a=>cexp(a));emit(9,e.args.length);return;
-      case "un":cexp(e.a);emit(11,kidx(`"${e.op}"`));return;
+      case "un":cexp(e.a);emit(11,kidx(kStr([...TE.encode(e.op)])));return;
       case "bin":
         if(e.op==="and"||e.op==="or"){cexp(e.a);emit(17);const j=emit(e.op==="and"?13:14);emit(15);cexp(e.b);F.code[j+1]=here();return}
-        cexp(e.a);cexp(e.b);emit(10,kidx(`"${e.op}"`));return;
-      case "tab":{emit(16);let n=0;for(const it of e.items){emit(17);if(it.k)cexp(it.k);else emit(1,kidx(String(++n)));cexp(it.v);emit(8)}return}
+        cexp(e.a);cexp(e.b);emit(10,kidx(kStr([...TE.encode(e.op)])));return;
+      case "tab":{emit(16);let n=0;for(const it of e.items){emit(17);if(it.k)cexp(it.k);else emit(1,kidx(kNum(++n)));cexp(it.v);emit(8)}return}
       case "func":{const id=compileProto(e.ps,e.body);emit(26,id);return}
     }
   };
   const cCallState=e=>{
-    if(e.k==="mcall"){cexp(e.o);emit(17);emit(1,kidx(strLua([...TE.encode(e.m)])));emit(7);emit(18);e.args.forEach(a=>cexp(a));emit(27,e.args.length+1);return}
+    if(e.k==="mcall"){cexp(e.o);emit(17);emit(1,kidx(kStr([...TE.encode(e.m)])));emit(7);emit(18);e.args.forEach(a=>cexp(a));emit(27,e.args.length+1);return}
     cexp(e.f);e.args.forEach(a=>cexp(a));emit(27,e.args.length);
   };
   const cblock=b=>{F.scopes.push(new Map());b.forEach(s=>cstat(s));F.scopes.pop()};
@@ -571,7 +600,7 @@ function buildVM(T,cff,raw,num,enc,antiTamper){
         F.scopes.push(new Map());
         const vars=s.names.map(n=>declare(n));
         const top=here();
-        const gp=emit(29,kidx(`{${vars.join(",")}}`),0);
+        const gp=emit(29,kidx(kRaw(vars.join(","))),0);
         F.loops.push([]);cblock(s.body);emit(12,top);
         const brk=F.loops.pop();const exit=here();emit(15);
         F.code[gp+2]=exit;for(const j of brk)F.code[j+1]=exit;
@@ -581,7 +610,7 @@ function buildVM(T,cff,raw,num,enc,antiTamper){
       case "set":{
         if(s.t.k==="name"){
           cexp(s.v);const r=lookup(s.t.n);
-          if(!r)emit(6,kidx(strLua([...TE.encode(s.t.n)])));
+          if(!r)emit(6,kidx(kStr([...TE.encode(s.t.n)])));
           else if(r.d)emit(25,r.d,r.s);
           else emit(4,r.s);
           return;
@@ -593,7 +622,7 @@ function buildVM(T,cff,raw,num,enc,antiTamper){
         s.ex.forEach((x,i)=>{cexp(x);if(i<tmp.length)emit(4,tmp[i]);else emit(15)});
         for(let i=s.ex.length;i<tmp.length;i++){emit(2);emit(4,tmp[i])}
         s.ts.forEach((t,i)=>{
-          if(t.k==="name"){emit(3,tmp[i]);const r=lookup(t.n);if(!r)emit(6,kidx(strLua([...TE.encode(t.n)])));else if(r.d)emit(25,r.d,r.s);else emit(4,r.s)}
+          if(t.k==="name"){emit(3,tmp[i]);const r=lookup(t.n);if(!r)emit(6,kidx(kStr([...TE.encode(t.n)])));else if(r.d)emit(25,r.d,r.s);else emit(4,r.s)}
           else{cexp(t.o);cexp(t.key);emit(3,tmp[i]);emit(8)}
         });
         return;
@@ -617,7 +646,7 @@ function buildVM(T,cff,raw,num,enc,antiTamper){
         return;
       }
       case "for":{
-        cexp(s.a);cexp(s.b);if(s.c)cexp(s.c);else emit(1,kidx("1"));
+        cexp(s.a);cexp(s.b);if(s.c)cexp(s.c);else emit(1,kidx(kNum(1)));
         const h=++F.nslot;emit(19,h);
         const top=here();const fc=emit(20,h);
         F.scopes.push(new Map());const v=declare(s.n);emit(21,h,v);
@@ -666,34 +695,33 @@ function buildVM(T,cff,raw,num,enc,antiTamper){
     return {oe,de,oh,dh};
   });
 
-  const KE_LIST=K.map(exprStr=>{
+  const KE_LIST=K.map(entry=>{
+    if(entry.ty==="n")return {lua:`{"n",${entry.val}}`,sumSeed:entry.val};
+    if(entry.ty==="b")return {lua:`{"b",${entry.val}}`,sumSeed:entry.val+7};
     const k=rint();
-    const bytes=[...TE.encode(exprStr)].map((b,j)=>b^ksS(j,k));
-    return {bytes,k};
+    const encBytes=entry.bytes.map((b,j)=>b^ksS(j,k));
+    const inner=encBytes.reduce((a,b,j)=>((a+(b+j*13+k)*131+17))%2147483648,0);
+    return {lua:`{"${entry.ty}",{${encBytes.join(",")}},${k}}`,sumSeed:inner};
   });
 
   if(raw)return {K,KE_LIST,prs,P,SEED_O,STEP_O,SEED_D,STEP_D,encs};
-  const D1="local D=function(t,k)local r={}for i=1,#t do local j=i-1 r[i]=string.char(bit32.bxor(t[i],(k*(j+3)+7*j*j+11*j)%256))end return table.concat(r)end";
   const RT=VM_RT_DUAL.replace(/H\[(\d+)\]/g,(m,n)=>`H[${P[+n]}]`).replace(/op==23/g,`op==${P[23]}`);
   const atFlag=`local AT_ON=${antiTamper?"true":"false"}`;
-  const keLua=`local KE={${KE_LIST.map(x=>`{{${x.bytes.join(",")}},${x.k}}`).join(",")}}`;
+  const keLua=`local KE={${KE_LIST.map(x=>x.lua).join(",")}}`;
 
   if(!enc){
     const PRs=prs.map(q=>`{o={${q.o.join(",")}},d={${q.d.map(([a,b])=>`{${a},${b}}`).join(",")}},n=${q.n},p={${q.p.join(",")}},s=${q.s}}`);
-    return [D1,atFlag,keLua,`local PR={${PRs.join(",")}}`,RT,"RUN(PR[1],nil)"].join("\n");
+    return [atFlag,keLua,`local PR={${PRs.join(",")}}`,RT,"RUN(PR[1],nil)"].join("\n");
   }
 
-  const kSum=KE_LIST.reduce((acc,x,i)=>{
-    const inner=x.bytes.reduce((a,b,j)=>((a^(b+j*13+x.k))*131+17)%2147483648,0);
-    return ((acc^inner^(i+1))*16777+1)%2147483648;
-  },0);
+  const kSum=KE_LIST.reduce((acc,x,i)=>((acc^x.sumSeed^(i+1))*16777+1)%2147483648,0);
   const prSum=encs.reduce((acc,x,i)=>((acc^x.oh^x.dh^(i+1))*16777+1)%2147483648,0);
   const PRs=prs.map((q,k)=>`{o={${encs[k].oe.join(",")}},d={${encs[k].de.map(([a,b])=>`{${a},${b}}`).join(",")}},n=${q.n},p={${q.p.join(",")}},s=${q.s},ok=${encs[k].oh},dk=${encs[k].dh}}`);
   const freezeBlock=antiTamper?`if _type(table.freeze)=="function" then table.freeze(KE) for i=1,#PR do table.freeze(PR[i].o) for j=1,#PR[i].d do table.freeze(PR[i].d[j]) end table.freeze(PR[i].d) table.freeze(PR[i].p) table.freeze(PR[i]) end table.freeze(PR) end`:``;
   const DEC=[
     antiTamper?`CHK_RT(false)`:"",
     `local K_SUM,PR_SUM=${kSum},${prSum}`,
-    `local function calc_k()local h=0 for i=1,#KE do local slot=KE[i] local t,k=slot[1],slot[2] local inner=0 for j=1,#t do inner=(inner+(t[j]+(j-1)*13+k)*131+17)%2147483648 end h=(_bxor(_bxor(h,inner),i)*16777+1)%2147483648 end return h end`,
+    `local function calc_k()local h=0 for i=1,#KE do local slot=KE[i] local ty=slot[1] local inner=0 if ty=="n" then inner=slot[2] elseif ty=="b" then inner=slot[2]+7 else local t,k=slot[2],slot[3] for j=1,#t do inner=(inner+(t[j]+(j-1)*13+k)*131+17)%2147483648 end end h=(_bxor(_bxor(h,inner),i)*16777+1)%2147483648 end return h end`,
     `local function calc_pr()local h=0 for i=1,#PR do local q=PR[i] h=(_bxor(_bxor(_bxor(h,q.ok or 0),q.dk or 0),i)*16777+1)%2147483648 end return h end`,
     `if calc_k()~=K_SUM then _poison("constants_tampered") end`,
     `for i=1,#PR do local q=PR[i] local o,d=q.o,q.d`,
@@ -705,7 +733,7 @@ function buildVM(T,cff,raw,num,enc,antiTamper){
     freezeBlock,
     `calc_pr=nil`
   ].filter(Boolean).join("\n");
-  return [D1,atFlag,keLua,`local PR={${PRs.join(",")}}`,DEC,RT,"RUN(PR[1],nil)"].join("\n");
+  return [atFlag,keLua,`local PR={${PRs.join(",")}}`,DEC,RT,"RUN(PR[1],nil)"].join("\n");
 }
 
 const $=id=>document.getElementById(id);
